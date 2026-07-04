@@ -178,7 +178,6 @@ void printMemory()
     while(tV < heap_size){ 
         size_t bS = getBlockSize((void *)pS);
         size_t add =0; 
-        printf("Block Size: %ld tV: %ld\n", bS, tV);
         if(!bS)
             return;
         while(add<bS)
