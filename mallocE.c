@@ -1,4 +1,3 @@
-#include "mallocE.h"
 #include <stdio.h>
 #include <sys/mman.h>
 #include <errno.h>
@@ -10,14 +9,13 @@
 #define HEADER_SIZE sizeof(size_t)
 #define FOOTER_SIZE sizeof(size_t)
 
-bool init = false;
-void * start = nullptr; 
-const size_t heap_size = 64; 
+static bool init = false;
+static void * start = nullptr; 
+static const size_t heap_size = 128; 
 
-void printAddressBinaryContent(void *ptr) {
+static void printAddressBinaryContent(void *ptr) {
     size_t * addr = (size_t *) ptr;
     
-    // For 64-bit systems (adjust for 32-bit if needed)
     for (int i = 8*sizeof(size_t)-1; i >= 0; i--) {
         printf("%d", (int)(*addr >> i) & 1);
         if (i%8 == 0) printf(" ");
@@ -32,29 +30,13 @@ bool isAllocated(void *p)
     
     return !isAllocated;
 }
+
 size_t getBlockSize(void *p)
 {
     size_t * pS = ( size_t*)p; 
     size_t blockSize = *pS & ~0x0F;
     
     return blockSize;
-}
-void* getFooter(void *p){
-    size_t * pS = ( size_t*)p;
-    size_t bS  = getBlockSize(p);
-    return (void *) (pS+bS-1);
-}
-
-void printHF(void *p){
-    //print header
-    printf("\nHeader: ");
-    printAddressBinaryContent(p);
-
-    void *pf = getFooter(p);
-    printf("\nFooter: ");
-    printAddressBinaryContent(pf);
-
-    printf("\n\n");
 }
 
 void setHeader(void * p, size_t size, bool free)
@@ -68,25 +50,14 @@ void setHeader(void * p, size_t size, bool free)
     }
 }
 
-void setFooter(void * p, size_t size, bool free)
+void setFooter(void * p, size_t idx,  size_t nSize, bool free)
 {
     size_t * pS = (size_t *)p;
     if (free)
     {
-        *(pS + (size - 1)) = size | FLAG_FREE;
+        *(pS + (idx - 1)) = nSize | FLAG_FREE;
     }else{
-        *(pS + size - 1) = size;
-    }
-}
-//combine?
-void setFooter2(void * p, size_t cSize,  size_t nSize, bool free)
-{
-    size_t * pS = (size_t *)p;
-    if (free)
-    {
-        *(pS + (cSize - 1)) = nSize | FLAG_FREE;
-    }else{
-        *(pS + cSize - 1) = nSize;
+        *(pS + idx - 1) = nSize;
     }
 }
 
@@ -95,20 +66,20 @@ void * getPrev(void *p)
     //need to check boundaries
     size_t * pS = (size_t*)p;
     pS--;
-    uintptr_t ip = (uintptr_t)p;
+    uintptr_t ip = (uintptr_t)pS;
     uintptr_t is = (uintptr_t)start;
     if (ip < is) { 
         return nullptr;
-     } 
-    return (void *) pS;
+    }
+    return (void *) (pS - getBlockSize(pS) + 1);
 }
 
 void * getNext(void *p)
 {
     //boundary check
     size_t * pS = (size_t*)p;
-    size_t bS = getBlockSize(p);
-    void * next = (void *) (pS + bS);
+    size_t blockSize = getBlockSize(p);
+    void * next = (void *) (pS + blockSize);
     uintptr_t ip = (uintptr_t)next;
     uintptr_t is = (uintptr_t) (pS + heap_size);
     if (ip > is) { 
@@ -121,7 +92,7 @@ size_t getPaddedBlockSize(size_t req)
     size_t nBS=  (16 - (req + HEADER_SIZE +FOOTER_SIZE)%16) + (req + HEADER_SIZE +FOOTER_SIZE);// fix
     return nBS; 
 }
-// finds the first free block with at least req free bytes
+
 void * findFree(size_t req, size_t * pos)
 {
     size_t * pS = (size_t*)start;
@@ -129,46 +100,42 @@ void * findFree(size_t req, size_t * pos)
     while(posT < heap_size) // you cant do this. 
     {
         void * pT = (void*) pS; 
-        size_t bS = getBlockSize(pT);
-        if (bS >= getPaddedBlockSize(req) && !isAllocated(pT))
+        size_t blockSize = getBlockSize(pT);
+        if (blockSize >= getPaddedBlockSize(req) && !isAllocated(pT))
         {
             *pos = posT; 
             return pT;
         }
-        pS+=bS;
-        posT+=bS; 
+        pS+=blockSize;
+        posT+=blockSize; 
     }
 }
 
-
-
-bool allocate(void *p, size_t req)
+static bool allocate(void *p, size_t req)
 {
-    printf("Alllocate %ld\n", req);
-    size_t bS = getBlockSize(p);
-     printf("BS:  %ld\n", bS);
-    if (bS<req)//should not fail silently
+    size_t blockSize = getBlockSize(p);
+
+    if (blockSize<req)//should not fail silently
         return false; 
     size_t nBS= getPaddedBlockSize(req);
-    printf("Padded BS:  %ld\n", nBS);
-    if (nBS>bS) // should not fail silently
+    if (nBS>blockSize) // should not fail silently
         return false; 
-    else if(nBS == bS)
+    else if(nBS == blockSize)
     {
         setHeader(p, nBS, 0);
-        setFooter(p, nBS, 0);
+        setFooter(p, nBS, nBS, 0);
         return true; 
     }else{
         setHeader(p, nBS, 0);
-        setFooter2(p, nBS, nBS, 0);
+        setFooter(p, nBS, nBS, 0);
 
-        size_t nFBS = bS - nBS;
+        size_t nFBS = blockSize - nBS;
         size_t * pS = (size_t*)p;
-        setHeader((void *) (p + nBS+1), nFBS, 1);
-        setFooter2(p, nBS+1, nFBS, 1);
+        setHeader((void *) (pS + nBS), nFBS, 1);
+        setFooter(p, blockSize, nFBS, 1);
+        
         return true; 
     }
-
 }
 
 void printMemory()
@@ -176,16 +143,14 @@ void printMemory()
     size_t * pS = (size_t*)start;
     size_t tV=0;
     while(tV < heap_size){ 
-        size_t bS = getBlockSize((void *)pS);
+        size_t blockSize = getBlockSize((void *)pS);
         size_t add =0; 
-        if(!bS)
-            return;
-        while(add<bS)
+        while(add<blockSize)
         {
             if(add==0)
             {
                 printf("(h) (%p) (%ld) ", (pS+add), tV);
-            }else if(add == (bS-1))
+            }else if(add == (blockSize-1))
             {
                 printf("(f) (%p) (%ld) ", (pS+add), tV);
             }else{
@@ -196,10 +161,10 @@ void printMemory()
             add+=1;
             tV+=1;
         }
-        pS+=bS;
+        pS+=blockSize;
     }
 }
-bool initE()
+static bool initE()
 {
     if (start==nullptr)
     {
@@ -211,7 +176,7 @@ bool initE()
             return false; 
         };
         setHeader(start, heap_size, 1);
-        setFooter(start, heap_size, 1);
+        setFooter(start, heap_size, heap_size, 1);
     }
     return true;
 }
@@ -220,7 +185,6 @@ void * mallocE(size_t req)
 {
     if(!init){
         init = initE();
-        printMemory();
     }
     size_t pos = 0; 
     void *p = findFree(req, &pos);
@@ -234,12 +198,8 @@ void * mallocE(size_t req)
     
     if (allocate(p, req))
     {
-        printf("succesfull allocation\n");
-        printMemory();
         return p;
     }
-    
-        
 
     return nullptr;
 }
@@ -253,10 +213,6 @@ void freeE(void * p)
         return;
     }
 
-    // how can i tell if prev/next are in bound? 
-    // well its an address can i check if it belongs to an interval. 
-    // if prev < start -> out of bounds
-    // if next + getBlockSize(start) -> out of bounds. 
     void * prev = getPrev(p);
     void * next = getNext(p);
 
@@ -273,32 +229,36 @@ void freeE(void * p)
     // C1
     if((prev == nullptr || isAllocated(prev)) &&  (next == nullptr || isAllocated(next)))
     {
-        setHeader(p, getBlockSize(p), 0);
-        setFooter(p, getBlockSize(p), 0);
+        printf("C1\n");
+        setHeader(p, getBlockSize(p), 1);
+        setFooter(p, getBlockSize(p), getBlockSize(p), 1);
         return; 
     }
     // C2
     if( (prev != nullptr && !isAllocated(prev)) &&  (next == nullptr || isAllocated(next)))
     {
+        printf("C2\n");
         size_t nBS = getBlockSize(prev) + getBlockSize(p);
-        setHeader(prev, nBS, 0);
-        setFooter2(p, getBlockSize(p), nBS, 0);
+        setHeader(prev, nBS, 1);
+        setFooter(p, getBlockSize(p), nBS, 1);
         return; 
     }
     // C3
     if((prev == nullptr || isAllocated(prev)) &&  (next != nullptr && !isAllocated(next)))
     {
+        printf("C3\n");
         size_t nBS = getBlockSize(p) + getBlockSize(next);
-        setHeader(p, nBS, 0);
-        setFooter2(next, getBlockSize(next), nBS, 0);
+        setHeader(p, nBS, 1);
+        setFooter(next, getBlockSize(next), nBS, 1);
         return; 
     }
     // C4
     if((prev != nullptr &&  !isAllocated(prev)) &&  (next != nullptr && !isAllocated(next)))
     {
+        printf("C4\n");
         size_t nBS = getBlockSize(prev) + getBlockSize(p) + getBlockSize(next);
-        setHeader(prev, nBS, 0);
-        setFooter2(next, getBlockSize(next), nBS, 0);
+        setHeader(prev, nBS, 1);
+        setFooter(next, getBlockSize(next), nBS, 1);
         return; 
     }
     return; 
